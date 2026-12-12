@@ -401,7 +401,7 @@ window.OzvTable = function (pl, R, opts) {
     fin.addEventListener('change', function () {
       Array.prototype.forEach.call(fin.files, function (file) {
         if (file.size > 20 * 1024 * 1024) { toast(file.name + ' 20 MB sınırını aşıyor'); return; }
-        var ent = { name: file.name, size: file.size, items: null };
+        var ent = { name: file.name, size: file.size, items: null, file: file };
         files.push(ent);
         var ext = (file.name.split('.').pop() || '').toLowerCase(), job = null;
         if (ext === 'xlsx') job = file.arrayBuffer().then(readXlsx);
@@ -422,7 +422,7 @@ window.OzvTable = function (pl, R, opts) {
       document.getElementById('qcode').value = ''; document.getElementById('qp').value = ''; draw();
     });
     var form = document.getElementById('qform');
-    var plain = '', html = '', mailPlain = '';
+    var plain = '', html = '', mailPlain = '', subject = '';
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       var f = new FormData(form), list = load();
@@ -442,12 +442,81 @@ window.OzvTable = function (pl, R, opts) {
         rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + esc(c) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>' : '') +
         '<p style="margin:12px 0 0;white-space:pre-wrap">' + info.map(function (x) { return esc(x[0]) + ': ' + esc(cleanCell(x[1])); }).join('\n') + (fileLine ? '\n' + esc(fileLine) : '') + '</p>';
       var att = document.getElementById('qatt');
-      att.hidden = !files.length;
-      if (files.length) att.textContent = 'E-posta penceresi açıldığında yüklediğiniz dosyayı (' + files.map(function (x) { return x.name; }).join(', ') + ') e-postaya ek olarak eklemeyi unutmayın. Tarayıcılar dosyaları e-postaya otomatik ekleyemez.';
-      var subj = 'mailto:support@ozevren.com?subject=' + encodeURIComponent('Teklif talebi - ' + (f.get('firma') || f.get('ad')));
+      att.hidden = true;
+      att.innerHTML = '';
+      subject = 'Teklif talebi - ' + cleanCell(f.get('firma') || f.get('ad'));
+      var subj = 'mailto:support@ozevren.com?subject=' + encodeURIComponent(subject);
       mailPlain = subj + '&body=' + encodeURIComponent(plain);
       out.querySelector('a').href = mailPlain;
       out.scrollIntoView({ block: 'start' });
+    });
+    function b64utf8(t) {
+      var bytes = new TextEncoder().encode(t), bin = '';
+      for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(bin);
+    }
+    function wrap76(b) { return b.replace(/.{1,76}/g, '$&\r\n'); }
+    function hdr(t) { return /^[\x20-\x7e]*$/.test(t) ? t : '=?UTF-8?B?' + b64utf8(t) + '?='; }
+    function fileB64(file) {
+      return new Promise(function (res, rej) {
+        var r = new FileReader();
+        r.onload = function () { res(String(r.result).split(',')[1] || ''); };
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
+    }
+    function buildEml() {
+      return Promise.all(files.map(function (x) { return fileB64(x.file); })).then(function (datas) {
+        var mix = 'mix_' + Date.now().toString(36), alt = 'alt_' + Math.random().toString(36).slice(2);
+        var nl = '\r\n', out = [
+          'To: support@ozevren.com',
+          'Subject: ' + hdr(subject),
+          'X-Unsent: 1',
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="' + mix + '"', '',
+          '--' + mix,
+          'Content-Type: multipart/alternative; boundary="' + alt + '"', '',
+          '--' + alt,
+          'Content-Type: text/plain; charset=UTF-8',
+          'Content-Transfer-Encoding: base64', '',
+          wrap76(b64utf8(plain)),
+          '--' + alt,
+          'Content-Type: text/html; charset=UTF-8',
+          'Content-Transfer-Encoding: base64', '',
+          wrap76(b64utf8('<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' + html + '</body></html>')),
+          '--' + alt + '--', ''];
+        files.forEach(function (x, i) {
+          var type = x.file.type || 'application/octet-stream', nm = hdr(x.name);
+          out.push('--' + mix, 'Content-Type: ' + type + '; name="' + nm + '"', 'Content-Transfer-Encoding: base64',
+            'Content-Disposition: attachment; filename="' + nm + '"', '', wrap76(datas[i]));
+        });
+        out.push('--' + mix + '--', '');
+        return new Blob([out.join(nl)], { type: 'message/rfc822' });
+      });
+    }
+    function isPhone() { return window.matchMedia && matchMedia('(pointer:coarse)').matches && window.innerWidth < 900; }
+    document.getElementById('qmail').addEventListener('click', function (e) {
+      if (!files.length) return;
+      e.preventDefault();
+      var att = document.getElementById('qatt');
+      var shareFiles = files.map(function (x) { return x.file; });
+      if (isPhone() && navigator.canShare && navigator.canShare({ files: shareFiles })) {
+        navigator.share({ files: shareFiles, title: subject, text: plain }).catch(function () {});
+        att.hidden = false;
+        att.innerHTML = 'Paylaşım menüsünden e-posta uygulamanızı seçin. Talep metni ve dosyanız hazır gelir; alıcı olarak <b>support@ozevren.com</b> adresini yazıp gönderin.';
+        return;
+      }
+      buildEml().then(function (blob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'Teklif talebi.eml';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+        att.hidden = false;
+        att.innerHTML = '<b>Teklif talebi.eml</b> indirildi. Dosyayı açtığınızda e-posta programınızda (Outlook, Apple Mail) alıcısı, talep tablosu ve ekli dosyanız hazır bir e-posta açılır; Gönder\'e basmanız yeterlidir. ' +
+          'Web tarayıcısından e-posta kullanıyorsanız <a href="' + mailPlain + '">buradan e-postayı açıp</a> dosyanızı ekleyin.';
+      }, function () { window.location.href = mailPlain; });
     });
     function copyRich() {
       if (!(navigator.clipboard && window.ClipboardItem)) return Promise.reject(new Error('clipboard'));
